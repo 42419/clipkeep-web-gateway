@@ -25,7 +25,17 @@ async fn spawn_stub_dtk() -> String {
                         "content_id": "7316684387616099599",
                         "kind": "video",
                         "title": format!("stub {}", body["url"].as_str().unwrap_or("")),
-                        "media": { "video": { "url": "https://v.douyin.com/x.mp4" } }
+                        "raw": { "video": { "bit_rate": [] } },
+                        "media": {
+                            "video": { "url": "https://v.douyin.com/x.mp4" },
+                            // 故意乱序，并混入一条码率更高的水印流：网关应先剔除水印再排序。
+                            "streams": [
+                                { "width": 720, "height": 1280, "bitrate": 800_000, "watermark": false },
+                                { "width": 1080, "height": 1920, "bitrate": 1_200_000, "watermark": false },
+                                { "width": 1080, "height": 1920, "bitrate": 2_000_000, "watermark": false },
+                                { "width": 720, "height": 1280, "bitrate": 9_000_000, "watermark": true }
+                            ]
+                        }
                     }
                 }))
             }),
@@ -35,7 +45,15 @@ async fn spawn_stub_dtk() -> String {
             get(|| async {
                 Json(json!({
                     "success": true,
-                    "data": { "content_id": "1", "media": {} }
+                    "data": {
+                        "content_id": "1",
+                        "raw": { "video": { "bit_rate": [] } },
+                        "media": { "streams": [
+                            { "width": 720, "height": 1280, "bitrate": 700_000 },
+                            { "width": 1080, "height": 1920, "bitrate": 3_000_000 },
+                            { "width": 1080, "height": 1920, "bitrate": 1_000_000 }
+                        ] }
+                    }
                 }))
             }),
         );
@@ -56,6 +74,7 @@ fn test_config(dtk_base: String) -> Config {
         dtk_base,
         dtk_key: "test-key".into(),
         site_token: "test-token".into(),
+        shortcut_token: Some("test-shortcut-token".into()),
         sign_secret: "test-secret".into(),
         allowed_hosts: vec!["douyin.com".into()],
         static_dir: PathBuf::from(tempfile::tempdir().expect("tempdir").path()),
@@ -168,6 +187,152 @@ async fn parse_passes_envelope_through() {
     // 原样透传：content_id 必须还在 data 里，前端 mapper 才认得。
     assert_eq!(value["data"]["content_id"], json!("7316684387616099599"));
     assert!(value["data"]["media"].is_object());
+    // Web 入口维持原样，raw 仍返回（快捷指令入口才裁掉）。
+    assert!(value["data"]["raw"].is_object());
+}
+
+fn stream_values(body: &str, key: &str) -> Vec<i64> {
+    let value: Value = serde_json::from_str(body).expect("json");
+    value["data"]["media"]["streams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .map(|stream| stream[key].as_i64().expect("integer stream field"))
+        .collect()
+}
+
+#[tokio::test]
+async fn parse_returns_streams_sorted_by_quality_then_bitrate() {
+    let app = build_app().await;
+    let cookie = login(&app).await;
+
+    let (status, _, body) = call(&app, parse_request(Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1080P 按码率 2M > 1.2M；720P 800k；码率 9M 的 720P 水印流已剔除。
+    assert_eq!(stream_values(&body, "width"), vec![1080, 1080, 720]);
+    assert_eq!(
+        stream_values(&body, "bitrate"),
+        vec![2_000_000, 1_200_000, 800_000]
+    );
+}
+
+#[tokio::test]
+async fn task_result_is_finalized_and_sorted_too() {
+    let app = build_app().await;
+    let cookie = login(&app).await;
+
+    let request = Request::builder()
+        .uri("/api/tasks/abc123")
+        .header(header::COOKIE, &cookie)
+        .body(Body::empty())
+        .expect("task request");
+    let (status, _, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 直接查任务也必须经过 finalize，不能返回上游的乱序 streams。
+    assert_eq!(
+        stream_values(&body, "bitrate"),
+        vec![3_000_000, 1_000_000, 700_000]
+    );
+    assert_eq!(stream_values(&body, "width"), vec![1080, 1080, 720]);
+}
+
+fn shortcut_parse_request(token: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/api/shortcut/parse")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header("x-clipkeep-token", token);
+    }
+    builder
+        .body(Body::from(
+            json!({ "url": "7.68 分享文案 https://v.douyin.com/abc123/ 复制打开" }).to_string(),
+        ))
+        .expect("shortcut parse request")
+}
+
+#[tokio::test]
+async fn shortcut_parse_requires_its_own_token_not_a_cookie() {
+    let app = build_app().await;
+
+    let (status, _, body) = call(&app, shortcut_parse_request(None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("快捷指令令牌"));
+
+    let (status, _, _) = call(&app, shortcut_parse_request(Some("wrong-token"))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 浏览器 cookie 不能替代快捷指令 token。
+    let cookie = login(&app).await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/shortcut/parse")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, &cookie)
+        .body(Body::from(
+            json!({ "url": "https://v.douyin.com/abc123/" }).to_string(),
+        ))
+        .expect("cookie-only shortcut request");
+    let (status, _, _) = call(&app, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn shortcut_parse_returns_sorted_lean_envelope_without_cookie() {
+    let app = build_app().await;
+    let (status, _, body) = call(&app, shortcut_parse_request(Some("test-shortcut-token"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let value: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(value["success"], json!(true));
+    assert_eq!(value["data"]["content_id"], json!("7316684387616099599"));
+    assert!(value["data"].get("raw").is_none(), "快捷指令不需要 raw");
+    assert_eq!(stream_values(&body, "width"), vec![1080, 1080, 720]);
+    assert_eq!(
+        stream_values(&body, "bitrate"),
+        vec![2_000_000, 1_200_000, 800_000]
+    );
+}
+
+#[tokio::test]
+async fn shortcut_task_returns_sorted_lean_envelope_with_token() {
+    let app = build_app().await;
+    let request = Request::builder()
+        .uri("/api/shortcut/tasks/abc123")
+        .header("x-clipkeep-token", "test-shortcut-token")
+        .body(Body::empty())
+        .expect("shortcut task request");
+    let (status, _, body) = call(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let value: Value = serde_json::from_str(&body).expect("json");
+    assert!(value["data"].get("raw").is_none());
+    assert_eq!(
+        stream_values(&body, "bitrate"),
+        vec![3_000_000, 1_000_000, 700_000]
+    );
+
+    let wrong = Request::builder()
+        .uri("/api/shortcut/tasks/abc123")
+        .header("x-clipkeep-token", "wrong-token")
+        .body(Body::empty())
+        .expect("wrong shortcut task request");
+    let (status, _, _) = call(&app, wrong).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn shortcut_routes_are_disabled_when_token_is_not_configured() {
+    let base = spawn_stub_dtk().await;
+    let mut config = test_config(base);
+    config.shortcut_token = None;
+    let app = build_router(AppState::new(config).expect("state"));
+
+    let (status, _, body) = call(&app, shortcut_parse_request(Some("any-token"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.contains("未启用"));
 }
 
 #[tokio::test]

@@ -9,8 +9,10 @@ ClipKeep 网页版网关。把 DTK 的解析能力、Flutter web 的静态页面
 | `POST /api/session` | 用 `SITE_TOKEN` 换一张签名 cookie（`{token}`） |
 | `GET /api/session` | 查看当前是否已登录 |
 | `DELETE /api/session` | 清 cookie |
-| `POST /api/parse` | 透传 DTK `/api/v1/parse`，注入 `X-API-Key`，`wait=20` 超时自动补轮询 |
-| `GET /api/tasks/{id}` | 透传任务查询 |
+| `POST /api/parse` | 透传 DTK `/api/v1/parse`，注入 `X-API-Key`，`wait=20` 超时自动补轮询；最终结果已清洗并按画质/码率排序 |
+| `GET /api/tasks/{id}` | 透传任务查询；拿到最终内容时同样清洗、排序 |
+| `POST /api/shortcut/parse` | 给快捷指令的同款解析入口：用独立的 `X-ClipKeep-Token` 鉴权，不要求浏览器 cookie；不返回 `raw` |
+| `GET /api/shortcut/tasks/{id}` | 给快捷指令的任务查询入口：同一独立 token 鉴权；不返回 `raw` |
 | `GET /dl?u=<直链>&n=<文件名>` | 默认服务端流式中转（透传 Range）；`p=0` 时改为 302 跳 CDN |
 | `GET /img?u=<图片直链>` | 同源图片中转，网页端显示封面、头像用；内联返回，上限 8 MB，不跟随重定向 |
 | `POST /api/bundle` | 把一批直链下载到临时目录压成 zip，返回 `{token, saved, skipped}` |
@@ -21,6 +23,10 @@ ClipKeep 网页版网关。把 DTK 的解析能力、Flutter web 的静态页面
 **不做**：用户体系、数据库、转码、落盘、任务队列。
 
 透传 DTK 的 `{success, data}` envelope 是刻意的：Flutter 侧现成的 `dtk_mapper` 不用改一行。
+
+解析拿到最终内容后，`/api/parse` 与 `/api/tasks/{id}` 都会统一加工：剔除水印流，再把 `data.media.streams` 按观看画质从高到低排列；同一画质内码率从高到低，完全相同则保持上游原顺序。画质档位与界面标签一致：短边 ≥ 2160 为 `4K`，≥ 1440 为 `2K`，其余按短边 `{短边}P`；缺失分辨率或码率的异常流仍保留，但排在同档已知值之后。
+
+快捷指令走 `/api/shortcut/*`，复用同一套校验、限流、解析、排序，但不要求先输网页口令换 cookie；它用独立环境变量 `SHORTCUT_TOKEN`，请求时放在 `X-ClipKeep-Token` 头里。`SHORTCUT_TOKEN` 留空时这两条路由整体返回 404；填了则至少 16 个字符。快捷指令响应不包含平台原始 `raw` 数据，避免把数百 KB 的无用内容传给手机。
 
 ## 部署（不需要装 Rust）
 
@@ -62,6 +68,8 @@ DTK_BASE=http://127.0.0.1:58000
 DTK_API_KEY=
 # 前端访问口令，至少 8 位；用 openssl rand -base64 24 生成
 SITE_TOKEN=
+# 可选：快捷指令独立令牌，至少 16 位；留空关闭 /api/shortcut/*
+SHORTCUT_TOKEN=
 # Flutter web 产物目录
 STATIC_DIR=./static
 # 打包下载的临时目录，需要可写（systemd 下配合 ReadWritePaths）
@@ -254,6 +262,8 @@ server {
 error_page 497 =301 https://$host:$server_port$request_uri;
 ```
 
+`/api/shortcut/parse` 与 `/api/shortcut/tasks/{id}` 位于已有的 `/api/` 前缀下，现有 nginx 的 `location /api/` 已经会转发到网关，不需要为快捷指令再加 `location`。网关继续只监听 `127.0.0.1:8080`，公网只暴露 nginx 的 HTTPS 端口；快捷指令用 `X-ClipKeep-Token: <SHORTCUT_TOKEN>` 请求头即可。不要把 `SHORTCUT_TOKEN` 放 URL 查询串，也不要直接暴露网关端口。
+
 证书方面，Let's Encrypt 自 2026-01-15 起支持纯 IP 证书，不需要域名和备案，有效期 6 天：
 
 ```bash
@@ -293,6 +303,7 @@ DTK 返回的每条流有三条 URL：两条 `douyinvod.com` 直链、一条 `ww
 ## 安全边界
 
 - `X-API-Key` 永不下发前端，只存在于网关进程内存
+- `SHORTCUT_TOKEN` 是快捷指令专用凭证，与 `SITE_TOKEN`、`DTK_API_KEY` 相互独立；只在请求头传递，比较使用常数时间实现；留空时快捷指令路由关闭
 - `/dl` 与 `/img` 只放行 `ALLOWED_HOSTS` 里的域名，防止变成开放代理
 - `/img` 不跟随重定向：跟随的话 302 的目标不受白名单约束，上游跳到内网地址服务端就会照着去拉
 - `/img` 只回图片：上游类型不是图片、文件头也认不出时直接报错，不放行 HTML 防盗链页；单张上限 8 MB

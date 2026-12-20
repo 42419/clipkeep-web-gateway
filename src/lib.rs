@@ -37,6 +37,9 @@ use crate::ratelimit::RateLimiter;
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+/// 快捷指令等非浏览器客户端传入独立令牌的请求头。
+pub const SHORTCUT_TOKEN_HEADER: &str = "x-clipkeep-token";
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -87,8 +90,19 @@ pub fn build_router(state: AppState) -> Router {
         get(session_status).post(login).delete(logout),
     );
 
+    // 浏览器走 cookie；快捷指令走独立 token。两套路由不混用，浏览器 cookie
+    // 不能调用快捷指令入口，快捷指令 token 也不能绕过网页端会话。
+    let shortcut = Router::new()
+        .route("/api/shortcut/parse", post(shortcut_parse))
+        .route("/api/shortcut/tasks/{id}", get(shortcut_task))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_shortcut_token,
+        ));
+
     Router::new()
         .merge(public)
+        .merge(shortcut)
         .merge(protected)
         .fallback_service({
             // Flutter web 只有单页；找不到的资源回 index.html，避免刷新 404。
@@ -176,6 +190,28 @@ async fn require_session(
     Ok(response)
 }
 
+/// 非浏览器客户端鉴权：只认独立 `SHORTCUT_TOKEN`，不认 cookie。
+/// `SHORTCUT_TOKEN` 留空时整组路由关闭，返回 404，不暴露入口是否存在。
+async fn require_shortcut_token(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let Some(expected) = state.config.shortcut_token.as_deref() else {
+        return Err(AppError::NotFound("快捷指令入口未启用".to_string()));
+    };
+    let supplied = req
+        .headers()
+        .get(SHORTCUT_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or_default();
+    if !auth::verify_secret(supplied, expected) {
+        return Err(AppError::Unauthorized("快捷指令令牌不正确"));
+    }
+    Ok(next.run(req).await)
+}
+
 // ---------- handlers ----------
 
 async fn healthz() -> Json<Value> {
@@ -238,6 +274,25 @@ async fn parse(
     Extension(ClientIp(ip)): Extension<ClientIp>,
     Json(body): Json<ParseRequest>,
 ) -> Result<Json<Value>, AppError> {
+    parse_for_client(&state, ip, body, false).await
+}
+
+async fn shortcut_parse(
+    State(state): State<AppState>,
+    Extension(ClientIp(ip)): Extension<ClientIp>,
+    Json(body): Json<ParseRequest>,
+) -> Result<Json<Value>, AppError> {
+    parse_for_client(&state, ip, body, true).await
+}
+
+/// `/api/parse` 与 `/api/shortcut/parse` 共用校验、限流、解析逻辑。
+/// `lean` 只在快捷指令入口为 true：去掉仅用于补 fps、体积很大的平台原始响应。
+async fn parse_for_client(
+    state: &AppState,
+    ip: IpAddr,
+    body: ParseRequest,
+    lean: bool,
+) -> Result<Json<Value>, AppError> {
     let normalized = normalize_input(&body.url);
     if normalized.is_empty() {
         return Err(AppError::BadRequest("请提供抖音链接".to_string()));
@@ -254,7 +309,10 @@ async fn parse(
         ));
     }
 
-    let envelope = state.dtk.parse(&normalized).await?;
+    let mut envelope = state.dtk.parse(&normalized).await?;
+    if lean {
+        strip_raw_for_shortcut(&mut envelope);
+    }
     Ok(Json(envelope))
 }
 
@@ -262,8 +320,29 @@ async fn task(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let envelope = state.dtk.task(&id).await?;
+    task_for_client(&state, &id, false).await
+}
+
+async fn shortcut_task(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, AppError> {
+    task_for_client(&state, &id, true).await
+}
+
+async fn task_for_client(state: &AppState, id: &str, lean: bool) -> Result<Json<Value>, AppError> {
+    let mut envelope = state.dtk.task(id).await?;
+    if lean {
+        strip_raw_for_shortcut(&mut envelope);
+    }
     Ok(Json(envelope))
+}
+
+/// 快捷指令只用归一化后的 `data.media`；原始响应动辄数百 KB，没必要传给手机。
+fn strip_raw_for_shortcut(envelope: &mut Value) {
+    if let Some(data) = envelope.get_mut("data").and_then(Value::as_object_mut) {
+        data.remove("raw");
+    }
 }
 
 // ---------- 输入归一化 ----------

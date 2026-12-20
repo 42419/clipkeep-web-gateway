@@ -38,6 +38,8 @@ pub struct Config {
     pub dtk_key: String,
     /// 前端首次输入的口令，只用来换 session cookie。
     pub site_token: String,
+    /// 非浏览器客户端（快捷指令）专用令牌；留空时关闭 `/api/shortcut/*`。
+    pub shortcut_token: Option<String>,
     /// cookie 签名密钥；留空则由 site_token 派生。
     pub sign_secret: String,
     pub allowed_hosts: Vec<String>,
@@ -88,6 +90,15 @@ impl Config {
                 value: "至少 8 个字符".to_string(),
             });
         }
+        let shortcut_token = opt("SHORTCUT_TOKEN");
+        if let Some(token) = shortcut_token.as_deref() {
+            if token.len() < 16 {
+                return Err(ConfigError::Invalid {
+                    name: "SHORTCUT_TOKEN",
+                    value: "至少 16 个字符".to_string(),
+                });
+            }
+        }
 
         let sign_secret = opt("SIGN_SECRET")
             .filter(|value| !value.trim().is_empty())
@@ -129,6 +140,7 @@ impl Config {
             dtk_base,
             dtk_key,
             site_token,
+            shortcut_token,
             sign_secret,
             allowed_hosts,
             static_dir: PathBuf::from(opt("STATIC_DIR").unwrap_or_else(|| "./static".to_string())),

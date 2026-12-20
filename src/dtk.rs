@@ -71,11 +71,15 @@ impl DtkClient {
 
     /// 透传任务查询，前端自己判断状态。
     pub async fn task(&self, id: &str) -> Result<Value, AppError> {
-        self.get(
-            &format!("/api/v1/tasks/{id}"),
-            &[("wait", "20"), ("lang", "zh")],
-        )
-        .await
+        let mut envelope = self
+            .get(
+                &format!("/api/v1/tasks/{id}"),
+                &[("wait", "20"), ("lang", "zh")],
+            )
+            .await?;
+        // 前端也可能从任务查询拿到最终内容，排序和其他出厂加工必须同样生效。
+        finalize(&mut envelope);
+        Ok(envelope)
     }
 
     async fn post(
@@ -195,11 +199,62 @@ fn is_play_url(raw: &str) -> bool {
         || raw.starts_with("http://www.douyin.com/aweme/v1/")
 }
 
-/// 响应出厂前的统一加工：先去水印，再筛链接，最后补帧率。
+/// 响应出厂前的统一加工：先去水印，再按画质/码率排序，筛链接，最后补帧率。
 fn finalize(envelope: &mut Value) {
     drop_watermarked(envelope);
+    sort_streams_by_quality(envelope);
     prefer_play_urls(envelope);
     enrich_fps(envelope);
+}
+
+/// 按观看端展示的画质档位降序排列 `media.streams`。
+///
+/// 档位与界面标签口径一致：短边 >= 2160 为 4K，>= 1440 为 2K，其余用短边数值
+/// 表示（即 `{短边}P`）。同档优先码率更高的；档位、码率都相同则保持上游原顺序
+/// （`sort_by_key` 是稳定排序），不靠上游当前恰好按码率降序来碰运气。
+///
+/// 缺失或非正的分辨率排在已知分辨率之后；同档内缺失码率排在已知码率之后。
+/// 这些异常流原样保留，是否可用仍由调用方决定。
+fn sort_streams_by_quality(envelope: &mut Value) {
+    let Some(streams) = envelope
+        .get_mut("data")
+        .and_then(|data| data.get_mut("media"))
+        .and_then(|media| media.get_mut("streams"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+
+    streams.sort_by_key(|stream| std::cmp::Reverse(stream_sort_key(stream)));
+}
+
+fn stream_sort_key(stream: &Value) -> (i64, i64) {
+    (quality_tier(stream), stream_bitrate(stream))
+}
+
+fn quality_tier(stream: &Value) -> i64 {
+    let width = as_i64(stream.get("width"));
+    let height = as_i64(stream.get("height"));
+    let (Some(width), Some(height)) = (width, height) else {
+        return 0;
+    };
+    if width <= 0 || height <= 0 {
+        return 0;
+    }
+    let short_edge = width.min(height);
+    if short_edge >= 2160 {
+        2160
+    } else if short_edge >= 1440 {
+        1440
+    } else {
+        short_edge
+    }
+}
+
+fn stream_bitrate(stream: &Value) -> i64 {
+    as_i64(stream.get("bitrate"))
+        .filter(|bitrate| *bitrate >= 0)
+        .unwrap_or(-1)
 }
 
 /// 剔除 `watermark != false` 的流。
@@ -561,5 +616,136 @@ mod tests {
         enrich_fps(&mut envelope);
 
         assert_eq!(envelope["data"]["media"]["streams"][0]["fps"], 50);
+    }
+
+    #[test]
+    fn sorts_same_quality_by_bitrate_desc_and_is_stable_for_ties() {
+        let mut envelope = json!({ "data": { "media": { "streams": [
+            {"name": "720-low", "width": 720, "height": 1280, "bitrate": 800_000},
+            {"name": "1080-low", "width": 1080, "height": 1920, "bitrate": 1_000_000},
+            {"name": "1080-high", "width": 1080, "height": 1920, "bitrate": 2_000_000},
+            {"name": "720-high", "width": 720, "height": 1280, "bitrate": 1_500_000},
+            {"name": "1080-tie-a", "width": 1080, "height": 1920, "bitrate": 2_000_000},
+            {"name": "1080-tie-b", "width": 1080, "height": 1920, "bitrate": 2_000_000}
+        ] } } });
+
+        sort_streams_by_quality(&mut envelope);
+
+        let order: Vec<&str> = envelope["data"]["media"]["streams"]
+            .as_array()
+            .expect("streams")
+            .iter()
+            .map(|stream| stream["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "1080-high",
+                "1080-tie-a",
+                "1080-tie-b",
+                "1080-low",
+                "720-high",
+                "720-low"
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_by_displayed_quality_tier_then_bitrate() {
+        let mut envelope = json!({ "data": { "media": { "streams": [
+            // 4K 档：短边 2200/2160 都显示为 4K，同档比码率，不按原始短边细分。
+            {"name": "4k-short2200-6m", "width": 2200, "height": 4000, "bitrate": 6_000_000},
+            {"name": "4k-short2160-9m", "width": 3840, "height": 2160, "bitrate": 9_000_000},
+            {"name": "4k-short2160-5m", "width": 3840, "height": 2160, "bitrate": 5_000_000},
+            // 2K 档：短边 1800/1440 都显示为 2K，码率高的 1440 排在 1800 前面。
+            {"name": "2k-short1800-6.5m", "width": 1800, "height": 3200, "bitrate": 6_500_000},
+            {"name": "2k-short1440-7m", "width": 1440, "height": 2560, "bitrate": 7_000_000},
+            // 1439 已低于 2K 档，哪怕码率更高也不能排到 2K 前面。
+            {"name": "1439p-10m", "width": 2560, "height": 1439, "bitrate": 10_000_000},
+            {"name": "1080p-12m", "width": 1080, "height": 1920, "bitrate": 12_000_000}
+        ] } } });
+
+        sort_streams_by_quality(&mut envelope);
+
+        let order: Vec<&str> = envelope["data"]["media"]["streams"]
+            .as_array()
+            .expect("streams")
+            .iter()
+            .map(|stream| stream["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "4k-short2160-9m",
+                "4k-short2200-6m",
+                "4k-short2160-5m",
+                "2k-short1440-7m",
+                "2k-short1800-6.5m",
+                "1439p-10m",
+                "1080p-12m"
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_missing_dimensions_and_bitrate_last() {
+        let mut envelope = json!({ "data": { "media": { "streams": [
+            {"name": "missing-dims-9m", "width": null, "height": 1920, "bitrate": 9_000_000},
+            {"name": "540-known-100k", "width": 540, "height": 960, "bitrate": 100_000},
+            {"name": "540-no-bitrate", "width": 540, "height": 960},
+            {"name": "720-known-50k", "width": 720, "height": 1280, "bitrate": 50_000},
+            {"name": "zero-width", "width": 0, "height": 1080, "bitrate": 9_000_000}
+        ] } } });
+
+        sort_streams_by_quality(&mut envelope);
+
+        let order: Vec<&str> = envelope["data"]["media"]["streams"]
+            .as_array()
+            .expect("streams")
+            .iter()
+            .map(|stream| stream["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "720-known-50k",
+                "540-known-100k",
+                "540-no-bitrate",
+                "missing-dims-9m",
+                "zero-width"
+            ]
+        );
+    }
+
+    #[test]
+    fn finalize_drops_watermarked_then_sorts_remaining_streams() {
+        let mut envelope = json!({ "data": { "media": { "streams": [
+            {"name": "720-clean", "width": 720, "height": 1280, "bitrate": 800_000, "watermark": false},
+            {"name": "720-watermarked", "width": 720, "height": 1280, "bitrate": 9_000_000, "watermark": true},
+            {"name": "1080-clean", "width": 1080, "height": 1920, "bitrate": 1_000_000, "watermark": false}
+        ] } } });
+
+        finalize(&mut envelope);
+
+        let streams = envelope["data"]["media"]["streams"]
+            .as_array()
+            .expect("streams");
+        let names: Vec<&str> = streams
+            .iter()
+            .map(|stream| stream["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, vec!["1080-clean", "720-clean"]);
+    }
+
+    #[test]
+    fn sorting_is_noop_for_non_content_or_missing_streams() {
+        for mut envelope in [
+            json!({ "success": true, "data": { "task_id": "abc", "state": "running" } }),
+            json!({ "success": true, "data": { "kind": "image_album", "media": { "streams": [], "images": [] } } }),
+        ] {
+            let before = envelope.clone();
+            sort_streams_by_quality(&mut envelope);
+            assert_eq!(envelope, before);
+        }
     }
 }
